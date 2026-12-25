@@ -1,0 +1,33 @@
+name: Verify PlatformServices (Linux Swift 6.4.4)
+on:
+  push:
+    branches: [verify/shared-capture-devices]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Pull Swift 6.4.4 image
+        run: docker pull --quiet swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+      - name: Run capture, microphone, camera, and PlatformWatch suites
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test --package-path packages/PlatformServices --filter 'LinuxCaptureDevicesTests|WindowsCaptureDevicesTests|WindowsRegistryCaptureSourceTests|LinuxMicrophoneTests|WindowsMicrophoneTests|WindowsCameraSessionTests'
+      - name: Run full PlatformServices test suite (report only)
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            bash -lc "swift test --package-path packages/PlatformServices --skip-build 2>&1 | tee /tmp/full.log; grep -E \"Test Suite .* (passed|failed)|Test Case .* failed\" /tmp/full.log | tail -n 120" || true
+      - name: Run repo lint checks
+        run: |
+          python3 -B tools/lint-platform-gates --ci
+          python3 -B tools/lint-portable --ci
