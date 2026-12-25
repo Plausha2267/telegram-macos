@@ -1,0 +1,229 @@
+name: Verify ColorPalette (Linux Swift 6.4.4)
+on:
+  push:
+    branches: [verify/content-filter-aligned-loop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pull Swift 6.4.4 image
+        run: docker pull --quiet swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+      - name: Run ColorPaletteTests (Debug)
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test --package-path packages/ColorPalette
+      - name: Run ColorPaletteTests (Release)
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test --package-path packages/ColorPalette -c release
+      - name: Release parity & timing benchmark (stock vs candidate)
+        run: |
+          mkdir -p /tmp/bench
+          cat > /tmp/bench/bench.swift <<'SWIFT'
+          import Foundation
+          @inline(__always)
+          func makeBuffer(width: Int, height: Int, pad: Int) -> [UInt8] {
+              let bpr = width * 4 + pad
+              var buf = [UInt8](repeating: 0xA5, count: bpr * height)
+              for row in 0 ..< height {
+                  for col in 0 ..< width {
+                      let i = row * bpr + col * 4
+                      let zero = ((row + col) % 19 == 0) && (col & ~3) < width
+                      buf[i] = zero ? 0 : UInt8(truncatingIfNeeded: row &* 53 &+ col &* 29 &+ 17)
+                      buf[i + 1] = zero ? 0 : UInt8(truncatingIfNeeded: row &* 71 &+ col &* 43 &+ 9)
+                      buf[i + 2] = zero ? 0 : UInt8(truncatingIfNeeded: row &* 97 &+ col &* 61 &+ 3)
+                      buf[i + 3] = UInt8(truncatingIfNeeded: row &* 37 &+ col &* 13 &+ 1)
+                  }
+              }
+              return buf
+          }
+          func oldMono(_ words: inout MutableSpan<UInt32>, rowCount: Int, rowWidth: Int, rowWords: Int, wB: UInt32, wG: UInt32, wR: UInt32) {
+              let maskFF = SIMD4<UInt32>(repeating: 0xff), maskA = SIMD4<UInt32>(repeating: 0xff00_0000), half = SIMD4<UInt32>(repeating: 512)
+              let mulB = SIMD4<UInt32>(repeating: wB), mulG = SIMD4<UInt32>(repeating: wG), mulR = SIMD4<UInt32>(repeating: wR)
+              let fastEnd = rowWidth & ~3
+              for row in 0 ..< rowCount {
+                  let base = row &* rowWords; var col = 0
+                  while col < fastEnd {
+                      let i = base &+ col; let p0 = words[i], p1 = words[i &+ 1], p2 = words[i &+ 2], p3 = words[i &+ 3]
+                      if ((p0 | p1 | p2 | p3) & 0x00ff_ffff) != 0 {
+                          let p = SIMD4<UInt32>(p0, p1, p2, p3)
+                          let y = ((p & maskFF) &* mulB &+ ((p &>> 8) & maskFF) &* mulG &+ ((p &>> 16) & maskFF) &* mulR &+ half) &>> 10
+                          let out = (p & maskA) | y | (y &<< 8) | (y &<< 16)
+                          words[i] = out[0]; words[i &+ 1] = out[1]; words[i &+ 2] = out[2]; words[i &+ 3] = out[3]
+                      }
+                      col &+= 4
+                  }
+                  while col < rowWidth {
+                      let i = base &+ col; let p = words[i]
+                      let y = ((p & 0xff) &* wB &+ ((p &>> 8) & 0xff) &* wG &+ ((p &>> 16) & 0xff) &* wR &+ 512) &>> 10
+                      words[i] = (p & 0xff00_0000) | y | (y &<< 8) | (y &<< 16)
+                      col &+= 1
+                  }
+              }
+          }
+          func oldDiag(_ words: inout MutableSpan<UInt32>, rowCount: Int, rowWidth: Int, rowWords: Int, wB: UInt32, wG: UInt32, wR: UInt32) {
+              let maskFF = SIMD4<UInt32>(repeating: 0xff), maskA = SIMD4<UInt32>(repeating: 0xff00_0000), half = SIMD4<UInt32>(repeating: 512)
+              let mulB = SIMD4<UInt32>(repeating: wB), mulG = SIMD4<UInt32>(repeating: wG), mulR = SIMD4<UInt32>(repeating: wR)
+              let fastEnd = rowWidth & ~3
+              for row in 0 ..< rowCount {
+                  let base = row &* rowWords; var col = 0
+                  while col < fastEnd {
+                      let i = base &+ col; let p0 = words[i], p1 = words[i &+ 1], p2 = words[i &+ 2], p3 = words[i &+ 3]
+                      if ((p0 | p1 | p2 | p3) & 0x00ff_ffff) != 0 {
+                          let p = SIMD4<UInt32>(p0, p1, p2, p3)
+                          let ob = ((p & maskFF) &* mulB &+ half) &>> 10
+                          let og = (((p &>> 8) & maskFF) &* mulG &+ half) &>> 10
+                          let or = (((p &>> 16) & maskFF) &* mulR &+ half) &>> 10
+                          let out = (p & maskA) | ob | (og &<< 8) | (or &<< 16)
+                          words[i] = out[0]; words[i &+ 1] = out[1]; words[i &+ 2] = out[2]; words[i &+ 3] = out[3]
+                      }
+                      col &+= 4
+                  }
+                  while col < rowWidth {
+                      let i = base &+ col; let p = words[i]
+                      let ob = ((p & 0xff) &* wB &+ 512) &>> 10
+                      let og = (((p &>> 8) & 0xff) &* wG &+ 512) &>> 10
+                      let or = (((p &>> 16) & 0xff) &* wR &+ 512) &>> 10
+                      words[i] = (p & 0xff00_0000) | ob | (og &<< 8) | (or &<< 16)
+                      col &+= 1
+                  }
+              }
+          }
+          func oldMatrix(_ words: inout MutableSpan<UInt32>, rowCount: Int, rowWidth: Int, rowWords: Int,
+                         wBB: UInt32, wBG: UInt32, wBR: UInt32, wGB: UInt32, wGG: UInt32, wGR: UInt32, wRB: UInt32, wRG: UInt32, wRR: UInt32) {
+              let maskFF = SIMD4<UInt32>(repeating: 0xff), maskA = SIMD4<UInt32>(repeating: 0xff00_0000), half = SIMD4<UInt32>(repeating: 512)
+              let mBB = SIMD4<UInt32>(repeating: wBB), mBG = SIMD4<UInt32>(repeating: wBG), mBR = SIMD4<UInt32>(repeating: wBR)
+              let mGB = SIMD4<UInt32>(repeating: wGB), mGG = SIMD4<UInt32>(repeating: wGG), mGR = SIMD4<UInt32>(repeating: wGR)
+              let mRB = SIMD4<UInt32>(repeating: wRB), mRG = SIMD4<UInt32>(repeating: wRG), mRR = SIMD4<UInt32>(repeating: wRR)
+              let fastEnd = rowWidth & ~3
+              for row in 0 ..< rowCount {
+                  let base = row &* rowWords; var col = 0
+                  while col < fastEnd {
+                      let i = base &+ col; let p0 = words[i], p1 = words[i &+ 1], p2 = words[i &+ 2], p3 = words[i &+ 3]
+                      if ((p0 | p1 | p2 | p3) & 0x00ff_ffff) != 0 {
+                          let p = SIMD4<UInt32>(p0, p1, p2, p3)
+                          let b = p & maskFF, g = (p &>> 8) & maskFF, r = (p &>> 16) & maskFF
+                          let ob = (b &* mBB &+ g &* mGB &+ r &* mRB &+ half) &>> 10
+                          let og = (b &* mBG &+ g &* mGG &+ r &* mRG &+ half) &>> 10
+                          let or = (b &* mBR &+ g &* mGR &+ r &* mRR &+ half) &>> 10
+                          let out = (p & maskA) | ob | (og &<< 8) | (or &<< 16)
+                          words[i] = out[0]; words[i &+ 1] = out[1]; words[i &+ 2] = out[2]; words[i &+ 3] = out[3]
+                      }
+                      col &+= 4
+                  }
+                  while col < rowWidth {
+                      let i = base &+ col; let p = words[i]
+                      let b = p & 0xff, g = (p &>> 8) & 0xff, r = (p &>> 16) & 0xff
+                      let ob = (b &* wBB &+ g &* wGB &+ r &* wRB &+ 512) &>> 10
+                      let og = (b &* wBG &+ g &* wGG &+ r &* wRG &+ 512) &>> 10
+                      let or = (b &* wBR &+ g &* wGR &+ r &* wRR &+ 512) &>> 10
+                      words[i] = (p & 0xff00_0000) | ob | (og &<< 8) | (or &<< 16)
+                      col &+= 1
+                  }
+              }
+          }
+          @inline(__always)
+          func newAligned(_ words: inout MutableSpan<UInt32>, rowCount: Int, rowWidth: Int, rowWords: Int,
+                          simd: (SIMD4<UInt32>, SIMD4<UInt32>, SIMD4<UInt32>) -> SIMD4<UInt32>,
+                          scalar: (UInt32, UInt32, UInt32) -> UInt32) {
+              let maskFF = SIMD4<UInt32>(repeating: 0xff), maskA = SIMD4<UInt32>(repeating: 0xff00_0000)
+              let fastEnd = rowWidth & ~3
+              for row in 0 ..< rowCount {
+                  let base = row &* rowWords; var col = 0
+                  while col < fastEnd {
+                      let i = base &+ col; let p0 = words[i], p1 = words[i &+ 1], p2 = words[i &+ 2], p3 = words[i &+ 3]
+                      if ((p0 | p1 | p2 | p3) & 0x00ff_ffff) != 0 {
+                          let p = SIMD4<UInt32>(p0, p1, p2, p3)
+                          let out = (p & maskA) | simd(p & maskFF, (p &>> 8) & maskFF, (p &>> 16) & maskFF)
+                          words[i] = out[0]; words[i &+ 1] = out[1]; words[i &+ 2] = out[2]; words[i &+ 3] = out[3]
+                      }
+                      col &+= 4
+                  }
+                  while col < rowWidth {
+                      let i = base &+ col; let p = words[i]
+                      words[i] = (p & 0xff00_0000) | scalar(p & 0xff, (p &>> 8) & 0xff, (p &>> 16) & 0xff)
+                      col &+= 1
+                  }
+              }
+          }
+          func bench(_ label: String, _ runs: Int, _ body: () -> Void) -> Double {
+              body()
+              let t0 = Date().timeIntervalSinceReferenceDate
+              for _ in 0 ..< runs { body() }
+              return (Date().timeIntervalSinceReferenceDate - t0) * 1000.0 / Double(runs)
+          }
+          let w = 1027, h = 1024, pad = 4, bpr = w * 4 + pad, rw = bpr >> 2
+          let src = makeBuffer(width: w, height: h, pad: pad)
+          var a = src, b = src
+          let half = SIMD4<UInt32>(repeating: 512)
+          // Mono
+          a.withUnsafeMutableBytes { _ in }; do {
+              var s = a.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by)
+              oldMono(&wd, rowCount: h, rowWidth: w, rowWords: rw, wB: 117, wG: 601, wR: 306)
+          }
+          do {
+              var s = b.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by)
+              let wB: UInt32 = 117, wG: UInt32 = 601, wR: UInt32 = 306
+              let mB = SIMD4<UInt32>(repeating: wB), mG = SIMD4<UInt32>(repeating: wG), mR = SIMD4<UInt32>(repeating: wR)
+              newAligned(&wd, rowCount: h, rowWidth: w, rowWords: rw, simd: { b, g, r in let y = (b &* mB &+ g &* mG &+ r &* mR &+ half) &>> 10; return y | (y &<< 8) | (y &<< 16) }, scalar: { b, g, r in let y = (b &* wB &+ g &* wG &+ r &* wR &+ 512) &>> 10; return y | (y &<< 8) | (y &<< 16) })
+          }
+          precondition(a == b, "mono mismatch")
+          // Diag
+          a = src; b = src
+          do {
+              var s = a.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by)
+              oldDiag(&wd, rowCount: h, rowWidth: w, rowWords: rw, wB: 384, wG: 640, wR: 896)
+          }
+          do {
+              var s = b.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by)
+              let wB: UInt32 = 384, wG: UInt32 = 640, wR: UInt32 = 896
+              let mB = SIMD4<UInt32>(repeating: wB), mG = SIMD4<UInt32>(repeating: wG), mR = SIMD4<UInt32>(repeating: wR)
+              newAligned(&wd, rowCount: h, rowWidth: w, rowWords: rw, simd: { b, g, r in ((b &* mB &+ half) &>> 10) | (((g &* mG &+ half) &>> 10) &<< 8) | (((r &* mR &+ half) &>> 10) &<< 16) }, scalar: { b, g, r in ((b &* wB &+ 512) &>> 10) | (((g &* wG &+ 512) &>> 10) &<< 8) | (((r &* wR &+ 512) &>> 10) &<< 16) })
+          }
+          precondition(a == b, "diag mismatch")
+          // Matrix
+          a = src; b = src
+          do {
+              var s = a.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by)
+              oldMatrix(&wd, rowCount: h, rowWidth: w, rowWords: rw, wBB: 452, wBG: 379, wBR: 74, wGB: 379, wGG: 529, wGR: 95, wRB: 193, wRG: 116, wRR: 715)
+          }
+          do {
+              var s = b.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by)
+              let uBB: UInt32 = 452, uBG: UInt32 = 379, uBR: UInt32 = 74, uGB: UInt32 = 379, uGG: UInt32 = 529, uGR: UInt32 = 95, uRB: UInt32 = 193, uRG: UInt32 = 116, uRR: UInt32 = 715
+              let mBB = SIMD4<UInt32>(repeating: uBB), mBG = SIMD4<UInt32>(repeating: uBG), mBR = SIMD4<UInt32>(repeating: uBR)
+              let mGB = SIMD4<UInt32>(repeating: uGB), mGG = SIMD4<UInt32>(repeating: uGG), mGR = SIMD4<UInt32>(repeating: uGR)
+              let mRB = SIMD4<UInt32>(repeating: uRB), mRG = SIMD4<UInt32>(repeating: uRG), mRR = SIMD4<UInt32>(repeating: uRR)
+              newAligned(&wd, rowCount: h, rowWidth: w, rowWords: rw, simd: { b, g, r in let ob = (b &* mBB &+ g &* mGB &+ r &* mRB &+ half) &>> 10; let og = (b &* mBG &+ g &* mGG &+ r &* mRG &+ half) &>> 10; let or = (b &* mBR &+ g &* mGR &+ r &* mRR &+ half) &>> 10; return ob | (og &<< 8) | (or &<< 16) }, scalar: { b, g, r in let ob = (b &* uBB &+ g &* uGB &+ r &* uRB &+ 512) &>> 10; let og = (b &* uBG &+ g &* uGG &+ r &* uRG &+ 512) &>> 10; let or = (b &* uBR &+ g &* uGR &+ r &* uRR &+ 512) &>> 10; return ob | (og &<< 8) | (or &<< 16) })
+          }
+          precondition(a == b, "matrix mismatch")
+          print("PARITY OK: mono, diag, matrix all byte-identical on 1027x1024 padded BGRA")
+          for round in 1 ... 3 {
+              let om = bench("om", 40) { var s = a.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by); oldMono(&wd, rowCount: h, rowWidth: w, rowWords: rw, wB: 117, wG: 601, wR: 306) }
+              let nm = bench("nm", 40) { var s = b.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by); let wB: UInt32 = 117, wG: UInt32 = 601, wR: UInt32 = 306; let mB = SIMD4<UInt32>(repeating: wB), mG = SIMD4<UInt32>(repeating: wG), mR = SIMD4<UInt32>(repeating: wR); newAligned(&wd, rowCount: h, rowWidth: w, rowWords: rw, simd: { b, g, r in let y = (b &* mB &+ g &* mG &+ r &* mR &+ half) &>> 10; return y | (y &<< 8) | (y &<< 16) }, scalar: { b, g, r in let y = (b &* wB &+ g &* wG &+ r &* wR &+ 512) &>> 10; return y | (y &<< 8) | (y &<< 16) }) }
+              let od = bench("od", 40) { var s = a.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by); oldDiag(&wd, rowCount: h, rowWidth: w, rowWords: rw, wB: 384, wG: 640, wR: 896) }
+              let nd = bench("nd", 40) { var s = b.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by); let wB: UInt32 = 384, wG: UInt32 = 640, wR: UInt32 = 896; let mB = SIMD4<UInt32>(repeating: wB), mG = SIMD4<UInt32>(repeating: wG), mR = SIMD4<UInt32>(repeating: wR); newAligned(&wd, rowCount: h, rowWidth: w, rowWords: rw, simd: { b, g, r in ((b &* mB &+ half) &>> 10) | (((g &* mG &+ half) &>> 10) &<< 8) | (((r &* mR &+ half) &>> 10) &<< 16) }, scalar: { b, g, r in ((b &* wB &+ 512) &>> 10) | (((g &* wG &+ 512) &>> 10) &<< 8) | (((r &* wR &+ 512) &>> 10) &<< 16) }) }
+              let ox = bench("ox", 40) { var s = a.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by); oldMatrix(&wd, rowCount: h, rowWidth: w, rowWords: rw, wBB: 452, wBG: 379, wBR: 74, wGB: 379, wGG: 529, wGR: 95, wRB: 193, wRG: 116, wRR: 715) }
+              let nx = bench("nx", 40) { var s = b.mutableSpan; var by = s.mutableBytes; var wd = MutableSpan<UInt32>(mutating: &by); let uBB: UInt32 = 452, uBG: UInt32 = 379, uBR: UInt32 = 74, uGB: UInt32 = 379, uGG: UInt32 = 529, uGR: UInt32 = 95, uRB: UInt32 = 193, uRG: UInt32 = 116, uRR: UInt32 = 715; let mBB = SIMD4<UInt32>(repeating: uBB), mBG = SIMD4<UInt32>(repeating: uBG), mBR = SIMD4<UInt32>(repeating: uBR); let mGB = SIMD4<UInt32>(repeating: uGB), mGG = SIMD4<UInt32>(repeating: uGG), mGR = SIMD4<UInt32>(repeating: uGR); let mRB = SIMD4<UInt32>(repeating: uRB), mRG = SIMD4<UInt32>(repeating: uRG), mRR = SIMD4<UInt32>(repeating: uRR); newAligned(&wd, rowCount: h, rowWidth: w, rowWords: rw, simd: { b, g, r in let ob = (b &* mBB &+ g &* mGB &+ r &* mRB &+ half) &>> 10; let og = (b &* mBG &+ g &* mGG &+ r &* mRG &+ half) &>> 10; let or = (b &* mBR &+ g &* mGR &+ r &* mRR &+ half) &>> 10; return ob | (og &<< 8) | (or &<< 16) }, scalar: { b, g, r in let ob = (b &* uBB &+ g &* uGB &+ r &* uRB &+ 512) &>> 10; let og = (b &* uBG &+ g &* uGG &+ r &* uRG &+ 512) &>> 10; let or = (b &* uBR &+ g &* uGR &+ r &* uRR &+ 512) &>> 10; return ob | (og &<< 8) | (or &<< 16) }) }
+              print(String(format: "round %d: mono old=%.3fms new=%.3fms | diag old=%.3fms new=%.3fms | matrix old=%.3fms new=%.3fms", round, om, nm, od, nd, ox, nx))
+          }
+          SWIFT
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume /tmp/bench:/bench --workdir /bench \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            bash -lc "swiftc -O bench.swift -o /tmp/bench_bin && /tmp/bench_bin"
+      - name: Run repo lint checks
+        run: |
+          python3 -B tools/lint-platform-gates --ci
+          python3 -B tools/lint-portable --ci
