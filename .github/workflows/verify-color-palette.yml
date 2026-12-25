@@ -14,6 +14,14 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Check out Loom submodule
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          for try in 1 2 3 4; do
+            git submodule update --init --depth 1 -- packages/Loom && break
+            [ $try = 4 ] && exit 1
+            sleep $((try * 10))
+          done
       - name: Pull Swift 6.4.4 image
         run: docker pull --quiet swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
       - name: Run ColorPaletteTests (Debug)
