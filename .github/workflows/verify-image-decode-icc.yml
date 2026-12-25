@@ -1,0 +1,388 @@
+name: Verify Unified ICC Engine
+on:
+  push:
+    branches: [verify/unified-icc-color-engine]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-swift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out Loom submodule
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          for try in 1 2 3 4; do
+            git submodule update --init --depth 1 -- packages/Loom && break
+            [ $try = 4 ] && exit 1
+            sleep $((try * 10))
+          done
+      - name: Generate real ICC v2/v4 profiles and LittleCMS 2 reference outputs
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq liblcms2-dev
+          mkdir -p /tmp/icc_parity
+          cat > /tmp/lcms_gen.c <<'CCODE'
+          #include <lcms2.h>
+          #include <math.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+
+          static void lcms_err(cmsContext id, cmsUInt32Number code, const char *text) {
+              (void)id; (void)code;
+              fprintf(stderr, "lcms2: %s\n", text);
+          }
+
+          static void save_profile_and_ref(const char *name, cmsHPROFILE h, cmsUInt32Number inFmt,
+                                           int inCh, const uint8_t *samples, int count) {
+              char iccPath[256], refPath[256];
+              snprintf(iccPath, sizeof(iccPath), "/tmp/icc_parity/%s.icc", name);
+              snprintf(refPath, sizeof(refPath), "/tmp/icc_parity/%s.bin", name);
+              if (!cmsSaveProfileToFile(h, iccPath)) { fprintf(stderr, "save failed %s\n", name); exit(1); }
+              cmsHPROFILE saved = cmsOpenProfileFromFile(iccPath, "r");
+              cmsHPROFILE srgb = cmsCreate_sRGBProfile();
+              cmsHTRANSFORM xf = cmsCreateTransform(saved, inFmt, srgb, TYPE_RGB_8,
+                                                    INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOOPTIMIZE);
+              if (!xf) { fprintf(stderr, "transform failed %s\n", name); exit(1); }
+              uint8_t *out = calloc((size_t)count, 3);
+              cmsDoTransform(xf, samples, out, (cmsUInt32Number)count);
+              FILE *f = fopen(refPath, "wb");
+              uint32_t hdr[2] = { (uint32_t)inCh, (uint32_t)count };
+              fwrite(hdr, 4, 2, f);
+              fwrite(samples, 1, (size_t)count * (size_t)inCh, f);
+              fwrite(out, 1, (size_t)count * 3, f);
+              fclose(f);
+              free(out);
+              cmsDeleteTransform(xf);
+              cmsCloseProfile(srgb);
+              cmsCloseProfile(saved);
+              printf("generated %s (%d patches, %d ch)\n", name, count, inCh);
+          }
+
+          static cmsHPROFILE make_header(double ver, cmsColorSpaceSignature cs, cmsColorSpaceSignature pcs) {
+              cmsHPROFILE h = cmsCreateProfilePlaceholder(NULL);
+              cmsSetProfileVersion(h, ver);
+              cmsSetDeviceClass(h, ver >= 4.0 ? cmsSigDisplayClass : cmsSigOutputClass);
+              if (cs == cmsSigCmykData) cmsSetDeviceClass(h, cmsSigOutputClass);
+              cmsSetColorSpace(h, cs);
+              cmsSetPCS(h, pcs);
+              cmsSetHeaderRenderingIntent(h, INTENT_RELATIVE_COLORIMETRIC);
+              cmsWriteTag(h, cmsSigMediaWhitePointTag, cmsD50_XYZ());
+              return h;
+          }
+
+          static void fill_cmyk_samples(uint8_t *buf, int *n) {
+              int vals[] = {0, 64, 128, 192, 255};
+              int k = 0;
+              for (int c = 0; c < 5; c++)
+                  for (int m = 0; m < 5; m++)
+                      for (int y = 0; y < 5; y++)
+                          for (int b = 0; b < 3; b++) {
+                              buf[k*4+0] = (uint8_t)vals[c];
+                              buf[k*4+1] = (uint8_t)vals[m];
+                              buf[k*4+2] = (uint8_t)vals[y];
+                              buf[k*4+3] = (uint8_t)(b == 0 ? 0 : b == 1 ? 128 : 255);
+                              k++;
+                          }
+              *n = k;
+          }
+
+          static void fill_rgb_samples(uint8_t *buf, int *n) {
+              int vals[] = {0, 51, 102, 153, 204, 255};
+              int k = 0;
+              for (int r = 0; r < 6; r++)
+                  for (int g = 0; g < 6; g++)
+                      for (int b = 0; b < 6; b++) {
+                          buf[k*3+0] = (uint8_t)vals[r];
+                          buf[k*3+1] = (uint8_t)vals[g];
+                          buf[k*3+2] = (uint8_t)vals[b];
+                          k++;
+                      }
+              *n = k;
+          }
+
+          static void fill_gray_samples(uint8_t *buf, int *n) {
+              for (int i = 0; i < 256; i++) buf[i] = (uint8_t)i;
+              *n = 256;
+          }
+
+          static int lab_sampler_cmyk(const cmsUInt16Number in[], cmsUInt16Number out[], void *cargo) {
+              int v2 = cargo != NULL;
+              double c = in[0] / 65535.0, m = in[1] / 65535.0, y = in[2] / 65535.0, k = in[3] / 65535.0;
+              double L = 100.0 * (1.0 - k) * (1.0 - 0.30 * c - 0.55 * m - 0.12 * y);
+              double a = 45.0 * m - 40.0 * c + 5.0 * y;
+              double b = 55.0 * y - 35.0 * c - 15.0 * m;
+              cmsCIELab lab = { L, a, b };
+              if (v2) cmsFloat2LabEncodedV2(out, &lab); else cmsFloat2LabEncoded(out, &lab);
+              return 1;
+          }
+
+          static int xyz_sampler_cmyk(const cmsUInt16Number in[], cmsUInt16Number out[], void *cargo) {
+              (void)cargo;
+              double c = in[0] / 65535.0, m = in[1] / 65535.0, y = in[2] / 65535.0, k = in[3] / 65535.0;
+              double r = (1.0 - c) * (1.0 - k), g = (1.0 - m) * (1.0 - k), b = (1.0 - y) * (1.0 - k);
+              r = pow(r, 2.2); g = pow(g, 2.2); b = pow(b, 2.2);
+              cmsCIEXYZ xyz = {
+                  0.43607 * r + 0.38506 * g + 0.14307 * b,
+                  0.22250 * r + 0.71687 * g + 0.06062 * b,
+                  0.01393 * r + 0.09710 * g + 0.71417 * b
+              };
+              cmsFloat2XYZEncoded(out, &xyz);
+              return 1;
+          }
+
+          static int lab_sampler_rgb(const cmsUInt16Number in[], cmsUInt16Number out[], void *cargo) {
+              int v2 = cargo != NULL;
+              double r = in[0] / 65535.0, g = in[1] / 65535.0, b = in[2] / 65535.0;
+              double L = 15.0 + 75.0 * (0.25 * r + 0.60 * g + 0.15 * b);
+              double a = 50.0 * (r - g);
+              double bb = 50.0 * (0.5 * (r + g) - b);
+              cmsCIELab lab = { L, a, bb };
+              if (v2) cmsFloat2LabEncodedV2(out, &lab); else cmsFloat2LabEncoded(out, &lab);
+              return 1;
+          }
+
+          static int xyz_sampler_rgb(const cmsUInt16Number in[], cmsUInt16Number out[], void *cargo) {
+              (void)cargo;
+              double r = pow(in[0] / 65535.0, 2.2), g = pow(in[1] / 65535.0, 2.2), b = pow(in[2] / 65535.0, 2.2);
+              cmsCIEXYZ xyz = {
+                  0.515121 * r + 0.291977 * g + 0.157104 * b,
+                  0.241196 * r + 0.692245 * g + 0.066574 * b,
+                  0.041885 * g + 0.784073 * b
+              };
+              cmsFloat2XYZEncoded(out, &xyz);
+              return 1;
+          }
+
+          static int lab_sampler_gray(const cmsUInt16Number in[], cmsUInt16Number out[], void *cargo) {
+              int v2 = cargo != NULL;
+              double t = in[0] / 65535.0;
+              cmsCIELab lab = { 100.0 * pow(t, 0.8), 10.0 * t, 22.0 * t };
+              if (v2) cmsFloat2LabEncodedV2(out, &lab); else cmsFloat2LabEncoded(out, &lab);
+              return 1;
+          }
+
+          static int xyz_sampler_gray(const cmsUInt16Number in[], cmsUInt16Number out[], void *cargo) {
+              (void)cargo;
+              double t = pow(in[0] / 65535.0, 1.8);
+              cmsCIEXYZ xyz = { 0.9642 * t, 1.0 * t, 0.8249 * t };
+              cmsFloat2XYZEncoded(out, &xyz);
+              return 1;
+          }
+
+          static cmsToneCurve *make_curve(int isV2, double gamma) {
+              if (!isV2) return cmsBuildGamma(NULL, gamma);
+              cmsUInt16Number table[256];
+              for (int i = 0; i < 256; i++) {
+                  double v = pow(i / 255.0, gamma) * 65535.0;
+                  table[i] = (cmsUInt16Number)(v < 0 ? 0 : v > 65535 ? 65535 : v + 0.5);
+              }
+              return cmsBuildTabulatedToneCurve16(NULL, 256, table);
+          }
+
+          static void make_lut_profile(const char *name, double ver, cmsColorSpaceSignature cs,
+                                       cmsColorSpaceSignature pcs, int ch, const cmsUInt32Number *dims,
+                                       cmsSAMPLER16 sampler, int addMatrix,
+                                       cmsUInt32Number fmt, const uint8_t *samples, int count) {
+              int isV2 = ver < 4.0;
+              cmsHPROFILE h = make_header(ver, cs, pcs);
+              cmsPipeline *p = cmsPipelineAlloc(NULL, (cmsUInt32Number)ch, 3);
+              cmsToneCurve *id4[4];
+              for (int i = 0; i < 4; i++) id4[i] = make_curve(isV2, i == 0 ? 1.15 : 1.0);
+              cmsPipelineInsertStage(p, cmsAT_END, cmsStageAllocToneCurves(NULL, (cmsUInt32Number)ch, id4));
+              cmsStage *clut = cmsStageAllocCLut16bitGranular(NULL, dims, (cmsUInt32Number)ch, 3, NULL);
+              cmsStageSampleCLut16bit(clut, sampler, isV2 ? (void *)1 : NULL, 0);
+              cmsPipelineInsertStage(p, cmsAT_END, clut);
+              if (addMatrix) {
+                  cmsToneCurve *id3[3] = { make_curve(isV2, 1.0), make_curve(isV2, 1.0), make_curve(isV2, 1.0) };
+                  cmsPipelineInsertStage(p, cmsAT_END, cmsStageAllocToneCurves(NULL, 3, id3));
+                  double m[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+                  double off[3] = { 0, 0, 0 };
+                  cmsPipelineInsertStage(p, cmsAT_END, cmsStageAllocMatrix(NULL, 3, 3, m, off));
+                  for (int i = 0; i < 3; i++) cmsFreeToneCurve(id3[i]);
+              }
+              cmsToneCurve *b3[3] = { make_curve(isV2, 1.0), make_curve(isV2, 1.0), make_curve(isV2, 1.0) };
+              cmsPipelineInsertStage(p, cmsAT_END, cmsStageAllocToneCurves(NULL, 3, b3));
+              if (!cmsWriteTag(h, cmsSigAToB0Tag, p)) { fprintf(stderr, "write A2B0 failed %s\n", name); exit(1); }
+              cmsPipelineFree(p);
+              for (int i = 0; i < 4; i++) cmsFreeToneCurve(id4[i]);
+              for (int i = 0; i < 3; i++) cmsFreeToneCurve(b3[i]);
+              save_profile_and_ref(name, h, fmt, ch, samples, count);
+              cmsCloseProfile(h);
+          }
+
+          int main(void) {
+              cmsSetLogErrorHandler(lcms_err);
+              uint8_t cmyk[5*5*5*3*4], rgb[6*6*6*3], gray[256];
+              int nCmyk = 0, nRgb = 0, nGray = 0;
+              fill_cmyk_samples(cmyk, &nCmyk);
+              fill_rgb_samples(rgb, &nRgb);
+              fill_gray_samples(gray, &nGray);
+
+              cmsUInt32Number dCmyk[4] = {5, 6, 5, 4};
+              cmsUInt32Number dRgb[3] = {5, 6, 7};
+              cmsUInt32Number dGray[1] = {17};
+              cmsUInt32Number dCmykU[4] = {5, 5, 5, 5};
+              cmsUInt32Number dRgbU[3] = {7, 7, 7};
+
+              make_lut_profile("cmyk_v4_mab_lab", 4.3, cmsSigCmykData, cmsSigLabData, 4, dCmyk, lab_sampler_cmyk, 1, TYPE_CMYK_8, cmyk, nCmyk);
+              make_lut_profile("cmyk_v4_mab_lab_nomat", 4.3, cmsSigCmykData, cmsSigLabData, 4, dCmyk, lab_sampler_cmyk, 0, TYPE_CMYK_8, cmyk, nCmyk);
+              make_lut_profile("cmyk_v4_mab_xyz", 4.3, cmsSigCmykData, cmsSigXYZData, 4, dCmyk, xyz_sampler_cmyk, 0, TYPE_CMYK_8, cmyk, nCmyk);
+              make_lut_profile("cmyk_v2_mft2_lab", 2.4, cmsSigCmykData, cmsSigLabData, 4, dCmykU, lab_sampler_cmyk, 0, TYPE_CMYK_8, cmyk, nCmyk);
+              make_lut_profile("cmyk_v2_mft2_xyz", 2.4, cmsSigCmykData, cmsSigXYZData, 4, dCmykU, xyz_sampler_cmyk, 0, TYPE_CMYK_8, cmyk, nCmyk);
+
+              make_lut_profile("rgb_v4_mab_lab", 4.3, cmsSigRgbData, cmsSigLabData, 3, dRgb, lab_sampler_rgb, 1, TYPE_RGB_8, rgb, nRgb);
+              make_lut_profile("rgb_v4_mab_xyz", 4.3, cmsSigRgbData, cmsSigXYZData, 3, dRgb, xyz_sampler_rgb, 0, TYPE_RGB_8, rgb, nRgb);
+              make_lut_profile("rgb_v2_mft2_lab", 2.4, cmsSigRgbData, cmsSigLabData, 3, dRgbU, lab_sampler_rgb, 0, TYPE_RGB_8, rgb, nRgb);
+              make_lut_profile("rgb_v2_mft2_xyz", 2.4, cmsSigRgbData, cmsSigXYZData, 3, dRgbU, xyz_sampler_rgb, 0, TYPE_RGB_8, rgb, nRgb);
+
+              make_lut_profile("gray_v4_mab_lab_tinted", 4.3, cmsSigGrayData, cmsSigLabData, 1, dGray, lab_sampler_gray, 1, TYPE_GRAY_8, gray, nGray);
+              make_lut_profile("gray_v4_mab_xyz", 4.3, cmsSigGrayData, cmsSigXYZData, 1, dGray, xyz_sampler_gray, 0, TYPE_GRAY_8, gray, nGray);
+              make_lut_profile("gray_v2_mft2_lab_tinted", 2.4, cmsSigGrayData, cmsSigLabData, 1, dGray, lab_sampler_gray, 0, TYPE_GRAY_8, gray, nGray);
+
+              cmsCIExyY d65 = {0.3127, 0.3290, 1.0};
+              cmsCIExyYTRIPLE p3 = {{0.680, 0.320, 1.0}, {0.265, 0.690, 1.0}, {0.150, 0.060, 1.0}};
+              cmsFloat64Number srgbParams[5] = {2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045};
+              cmsToneCurve *srgbTrc[3];
+              for (int i = 0; i < 3; i++) srgbTrc[i] = cmsBuildParametricToneCurve(NULL, 4, srgbParams);
+              cmsHPROFILE p3h = cmsCreateRGBProfile(&d65, &p3, srgbTrc);
+              save_profile_and_ref("rgb_v4_p3_matrix", p3h, TYPE_RGB_8, 3, rgb, nRgb);
+              cmsCloseProfile(p3h);
+              for (int i = 0; i < 3; i++) cmsFreeToneCurve(srgbTrc[i]);
+
+              cmsToneCurve *dotGain = cmsBuildGamma(NULL, 1.8);
+              cmsHPROFILE gh = cmsCreateGrayProfile(&d65, dotGain);
+              save_profile_and_ref("gray_v4_trc", gh, TYPE_GRAY_8, 1, gray, nGray);
+              cmsCloseProfile(gh);
+              cmsFreeToneCurve(dotGain);
+              return 0;
+          }
+          CCODE
+          gcc -O2 /tmp/lcms_gen.c -llcms2 -lm -o /tmp/lcms_gen
+          /tmp/lcms_gen
+      - name: Pull Swift 6.4.4 image
+        run: docker pull --quiet swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+      - name: Run ImageDecodeTIFFTests (Debug)
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test --package-path packages/ImageDecodeXPC --filter ImageDecodeTIFFTests
+      - name: Run ImageDecodeTIFFTests (Release)
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test -c release --package-path packages/ImageDecodeXPC --filter ImageDecodeTIFFTests
+      - name: Cross-check ImageDecodeTIFF against LittleCMS 2 on generated profiles
+        run: |
+          cat > /tmp/icc_parity/check.swift <<'SWIFT'
+          import Foundation
+          import ImageDecodeTIFF
+
+          let dir = "/tmp/icc_parity"
+          let names = try FileManager.default.contentsOfDirectory(atPath: dir)
+              .filter { $0.hasSuffix(".icc") }
+              .map { String($0.dropLast(4)) }
+              .sorted()
+
+          var worstAll = 0
+          for name in names {
+              let icc = [UInt8](try Data(contentsOf: URL(fileURLWithPath: "\(dir)/\(name).icc")))
+              let bin = [UInt8](try Data(contentsOf: URL(fileURLWithPath: "\(dir)/\(name).bin")))
+              func u32(_ i: Int) -> Int {
+                  Int(bin[i]) | (Int(bin[i+1]) << 8) | (Int(bin[i+2]) << 16) | (Int(bin[i+3]) << 24)
+              }
+              let ch = u32(0), count = u32(4)
+              let samples = Array(bin[8 ..< 8 + count * ch])
+              let ref = Array(bin[8 + count * ch ..< 8 + count * ch + count * 3])
+              let got: [UInt8]
+              if ch == 4 {
+                  func le16(_ v: Int) -> [UInt8] { [UInt8(v & 0xff), UInt8((v >> 8) & 0xff)] }
+                  func le32(_ v: Int) -> [UInt8] { [UInt8(v & 0xff), UInt8((v >> 8) & 0xff), UInt8((v >> 16) & 0xff), UInt8((v >> 24) & 0xff)] }
+                  var file = [UInt8]([0x49, 0x49, 42, 0, 0, 0, 0, 0])
+                  let pixOff = file.count; file += samples
+                  let bpsOff = file.count; for _ in 0 ..< 4 { file += le32(8) }
+                  let iccOff = file.count; file += icc
+                  let dirOff = file.count
+                  file.replaceSubrange(4 ..< 8, with: le32(dirOff))
+                  file += le16(10)
+                  file += le16(256) + le16(4) + le32(1) + le32(count)
+                  file += le16(257) + le16(4) + le32(1) + le32(1)
+                  file += le16(258) + le16(4) + le32(4) + le32(bpsOff)
+                  file += le16(259) + le16(4) + le32(1) + le32(1)
+                  file += le16(262) + le16(4) + le32(1) + le32(5)
+                  file += le16(273) + le16(4) + le32(1) + le32(pixOff)
+                  file += le16(277) + le16(4) + le32(1) + le32(4)
+                  file += le16(278) + le16(4) + le32(1) + le32(1)
+                  file += le16(279) + le16(4) + le32(1) + le32(samples.count)
+                  file += le16(34675) + le16(7) + le32(icc.count) + le32(iccOff)
+                  file += le32(0)
+                  guard let pic = TIFFPicture(file, page: 0),
+                        let bgra = pic.premultipliedBGRA(width: count, height: 1, isTurned: false, isCancelled: { false }, jpeg: { _, _, _ in nil }) else {
+                      fatalError("TIFFPicture failed for \(name)")
+                  }
+                  got = (0 ..< count).flatMap { [bgra[$0*4+2], bgra[$0*4+1], bgra[$0*4]] }
+              } else {
+                  guard let profile = TIFFProfile(ArraySlice(icc), levels: 256, keepsStandard: true) else {
+                      fatalError("TIFFProfile failed for \(name)")
+                  }
+                  var out: [UInt8] = []
+                  out.reserveCapacity(count * 3)
+                  for i in 0 ..< count {
+                      let c = ch == 1 ? profile.grayColor(Int(samples[i])) : profile.color(Int(samples[i*3]), Int(samples[i*3+1]), Int(samples[i*3+2]))
+                      out += [c.x, c.y, c.z]
+                  }
+                  got = out
+              }
+              var maxErr = 0, sumErr = 0
+              for i in 0 ..< ref.count {
+                  let d = abs(Int(got[i]) - Int(ref[i]))
+                  if d > maxErr { maxErr = d }
+                  sumErr += d
+              }
+              let meanErr = Double(sumErr) / Double(ref.count)
+              print(String(format: "LCMS2 PARITY %-26s max=%d mean=%.3f", (name as NSString).utf8String!, maxErr, meanErr))
+              if maxErr > worstAll { worstAll = maxErr }
+              if maxErr > 2 {
+                  for p in 0 ..< count {
+                      let dr = abs(Int(got[p*3]) - Int(ref[p*3]))
+                      let dg = abs(Int(got[p*3+1]) - Int(ref[p*3+1]))
+                      let db = abs(Int(got[p*3+2]) - Int(ref[p*3+2]))
+                      if max(dr, dg, db) > 2 {
+                          print("  sample \(p): got=\(got[p*3..<p*3+3]) ref=\(ref[p*3..<p*3+3])")
+                          break
+                      }
+                  }
+              }
+          }
+          print("LCMS2 WORST DELTA ACROSS ALL \(names.count) PROFILES: \(worstAll)")
+          precondition(worstAll <= 3, "Exceeded LittleCMS 2 parity tolerance: \(worstAll)")
+          SWIFT
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --volume /tmp/icc_parity:/tmp/icc_parity --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            bash -lc '
+              PROD="packages/ImageDecodeXPC/.build/out/Products/Release-linux-x86_64"
+              if [ ! -d "$PROD" ]; then PROD="packages/ImageDecodeXPC/.build/release"; fi
+              OBJS=$(find packages/ImageDecodeXPC/.build -path "*Release*/ImageDecodeTIFF-t.build/*" -name "*.o" | tr "\n" " ")
+              VAL=$(find packages/ImageDecodeXPC/.build -path "*Release*/ImageDecodeValidation-t.build/*" -name "*.o" | tr "\n" " ")
+              BIF=$(find packages/ImageDecodeXPC/.build -path "*Release*/BoundedInflate-t.build/*" -name "*.o" | tr "\n" " ")
+              echo "Linking OBJS=$(echo $OBJS | wc -w) VAL=$(echo $VAL | wc -w) BIF=$(echo $BIF | wc -w)"
+              swiftc -O -I "$PROD" /tmp/icc_parity/check.swift $OBJS $VAL $BIF -o /tmp/icc_parity/check_bin && /tmp/icc_parity/check_bin
+            '
+      - name: Run remaining portable ImageDecodeXPC tests
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test --package-path packages/ImageDecodeXPC --skip ImageDecodeTIFFTests
+      - name: Run repository lint checks
+        run: |
+          python3 -B tools/lint-platform-gates --ci
+          python3 -B tools/lint-portable --ci
