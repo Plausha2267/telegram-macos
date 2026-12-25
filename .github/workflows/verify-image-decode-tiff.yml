@@ -1,0 +1,48 @@
+name: Verify ImageDecodeTIFF
+on:
+  push:
+    branches: [verify/cmyk-icc-v4-mab]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-swift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out Loom submodule
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          for try in 1 2 3 4; do
+            git submodule update --init --depth 1 -- packages/Loom && break
+            [ $try = 4 ] && exit 1
+            sleep $((try * 10))
+          done
+      - name: Pull Swift 6.4.4 image
+        run: docker pull --quiet swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+      - name: Run ImageDecodeTIFFTests (Debug)
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test --package-path packages/ImageDecodeXPC --filter ImageDecodeTIFFTests
+      - name: Run ImageDecodeTIFFTests (Release)
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test -c release --package-path packages/ImageDecodeXPC --filter ImageDecodeTIFFTests
+      - name: Run remaining portable ImageDecodeXPC tests
+        run: |
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            --volume "$PWD:$PWD" --workdir "$PWD" \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            swift test --package-path packages/ImageDecodeXPC --skip ImageDecodeTIFFTests
+      - name: Run repository lint checks
+        run: |
+          python3 -B tools/lint-platform-gates --ci
+          python3 -B tools/lint-portable --ci
