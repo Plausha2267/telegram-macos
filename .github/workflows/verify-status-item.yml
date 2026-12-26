@@ -1,0 +1,32 @@
+name: Verify shared StatusItemChecks
+
+on:
+  push:
+    branches:
+      - verify/shared-status-item-checks
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout verification branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run PlatformServices tests and mutation-fault matrix in Swift 6.4.4
+        run: |
+          BASE_SHA=$(cat .verify-base-sha)
+          CID=$(docker run -d --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+            -v "$PWD:/work" -w /work \
+            swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64 \
+            sleep 1500)
+          trap 'docker stop "$CID" >/dev/null 2>&1 || true' EXIT
+          echo '=== Swift version & diff ==='
+          docker exec "$CID" swift --version
+          git diff --shortstat "${BASE_SHA}...HEAD~1" -- '*.swift'
+          echo '=== AFTER: Build tests ==='
+          docker exec "$CID" swift build --build-tests --package-path packages/PlatformServices
+          echo '=== DIAGNOSTIC MATRIX ==='
+          python3 .verify-faults.py "$BASE_SHA" "$CID"
